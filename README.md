@@ -1,5 +1,15 @@
 # 叠号（Multi-Agent Account Manager）
 
+> **Unofficial optimized fork:** This repository is an unofficial fork of
+> [ldjx7/multi-agent-account-manager](https://github.com/ldjx7/multi-agent-account-manager),
+> maintained to provide a smaller Android **arm64-v8a** APK. It is not an
+> official upstream release. The original project and this fork are licensed
+> under Apache-2.0; see [LICENSE](LICENSE). The optimized Android build is
+> produced by the `Android arm64 lite APK` GitHub Actions workflow. If no
+> release-signing secrets are configured, that workflow uses an ephemeral
+> signing key, so the APK is installable as a fresh install but cannot update
+> the upstream APK or a previous ephemeral-signed build in place.
+
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
 
 ## 加入「叠号」AI 交流群

@@ -1,0 +1,179 @@
+name: Android arm64 lite APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/android-arm64-lite.yml"
+      - "package.json"
+      - "package-lock.json"
+      - "index.html"
+      - "public/**"
+      - "scripts/sync-android-resources.mjs"
+      - "src/**"
+      - "src-tauri/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: android-arm64-lite-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  android-arm64-lite:
+    name: Android arm64-v8a lite APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 70
+    env:
+      NDK_VERSION: 28.2.13676358
+      BUILD_TOOLS: 37.0.0
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Install Android SDK and NDK
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-36" \
+            "platforms;android-37.0" \
+            "build-tools;$BUILD_TOOLS" \
+            "ndk;$NDK_VERSION"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ./src-tauri -> target
+          key: android-arm64-lite
+
+      - run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Initialize Android project
+        run: npm run tauri -- android init --ci --skip-targets-install
+
+      - name: Build arm64-v8a release APK
+        run: |
+          ok=0
+          for attempt in 1 2 3; do
+            if npm run tauri -- android build --apk --target aarch64 --ci; then
+              ok=1
+              break
+            fi
+            echo "Android arm64 APK build failed on attempt $attempt, retrying..." >&2
+            sleep 20
+          done
+          if [ "$ok" -ne 1 ]; then
+            exit 1
+          fi
+          find src-tauri/gen/android/app/build/outputs/apk -type f -name '*.apk' -print
+
+      - name: Sign with ephemeral key and verify APK
+        run: |
+          set -euo pipefail
+          mapfile -t unsigned_apks < <(
+            find src-tauri/gen/android/app/build/outputs/apk \
+              -type f -name '*-unsigned.apk' | sort
+          )
+          if [ "${#unsigned_apks[@]}" -ne 1 ]; then
+            echo "Expected exactly one unsigned APK, found ${#unsigned_apks[@]}" >&2
+            printf '%s\n' "${unsigned_apks[@]}" >&2
+            exit 1
+          fi
+
+          unsigned_apk="${unsigned_apks[0]}"
+          aligned_apk="$RUNNER_TEMP/account-manager-android-arm64-lite-aligned.apk"
+          signed_apk="$RUNNER_TEMP/account-manager-android-arm64-lite.apk"
+          keystore="$RUNNER_TEMP/ephemeral-android-lite.keystore"
+          store_password="$(openssl rand -hex 24)"
+          echo "::add-mask::$store_password"
+          trap 'rm -f "$keystore" "$aligned_apk"' EXIT
+
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/zipalign" \
+            -f -p 4 "$unsigned_apk" "$aligned_apk"
+
+          keytool -genkeypair \
+            -keystore "$keystore" \
+            -storetype PKCS12 \
+            -storepass "$store_password" \
+            -keypass "$store_password" \
+            -alias android-lite \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 3650 \
+            -dname "CN=Unofficial Android Lite Fork, O=ezargg64-lgtm, C=ID"
+
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" sign \
+            --ks "$keystore" \
+            --ks-key-alias android-lite \
+            --ks-pass "pass:$store_password" \
+            --key-pass "pass:$store_password" \
+            --out "$signed_apk" \
+            "$aligned_apk"
+
+          "$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner" verify \
+            --verbose --print-certs "$signed_apk"
+
+          python3 - "$signed_apk" <<'PY'
+          import hashlib
+          import pathlib
+          import sys
+          import zipfile
+
+          apk = pathlib.Path(sys.argv[1])
+          data = apk.read_bytes()
+          with zipfile.ZipFile(apk) as archive:
+              abis = sorted({
+                  name.split("/")[1]
+                  for name in archive.namelist()
+                  if name.startswith("lib/") and len(name.split("/")) > 2
+              })
+              native_libs = [
+                  (info.filename, info.file_size)
+                  for info in archive.infolist()
+                  if info.filename.startswith("lib/")
+              ]
+          print(f"APK: {apk.name}")
+          print(f"Size bytes: {len(data)}")
+          print(f"SHA-256: {hashlib.sha256(data).hexdigest()}")
+          print(f"ABIs: {', '.join(abis)}")
+          for name, size in sorted(native_libs):
+              print(f"Native library: {name} ({size} bytes)")
+          if abis != ["arm64-v8a"]:
+              raise SystemExit(f"Expected only arm64-v8a, found {abis}")
+          PY
+
+          {
+            echo "### Android arm64 lite APK"
+            echo
+            echo "- File: \`account-manager-android-arm64-lite.apk\`"
+            echo "- Size: \`$(stat -c%s "$signed_apk")\` bytes"
+            echo "- SHA-256: \`$(sha256sum "$signed_apk" | awk '{print $1}')\`"
+            echo "- ABI: \`arm64-v8a\` only"
+            echo "- Signing: ephemeral CI key; fresh install only, not an in-place update for upstream or previous ephemeral builds"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: android-arm64-lite-apk
+          path: ${{ runner.temp }}/account-manager-android-arm64-lite.apk
+          if-no-files-found: error
+          retention-days: 30
